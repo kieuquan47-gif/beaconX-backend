@@ -7,34 +7,46 @@ const keyPath = path.join(__dirname, 'serviceAccountKey.json');
 let fcmReady = false;
 let messaging = null;
 
-if (fs.existsSync(keyPath)) {
-    try {
-        const raw = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
+// Ưu tiên biến môi trường FIREBASE_SERVICE_ACCOUNT (dùng trên Render, không cần đưa file lên Git);
+// nếu không có thì đọc file cục bộ serviceAccountKey.json.
+function loadServiceAccount() {
+    const fromEnv = process.env.FIREBASE_SERVICE_ACCOUNT;
+    if (fromEnv && fromEnv.trim() !== '') {
+        return JSON.parse(fromEnv);
+    }
+    if (fs.existsSync(keyPath)) {
+        return JSON.parse(fs.readFileSync(keyPath, 'utf8'));
+    }
+    return null;
+}
 
+try {
+    const raw = loadServiceAccount();
+    if (raw) {
         if (!getApps().length) {
-            initializeApp({
-                credential: cert(raw),
-            });
+            initializeApp({ credential: cert(raw) });
         }
-
         messaging = getMessaging();
         fcmReady = true;
         console.log('[FCM] Đã khởi tạo Firebase Admin thành công.');
-    } catch (err) {
-        console.error('[FCM] Lỗi đọc/khởi tạo serviceAccountKey.json:', err.message);
-        console.error(err.stack);
+    } else {
+        console.log('[FCM] Chưa có FIREBASE_SERVICE_ACCOUNT hoặc serviceAccountKey.json.');
     }
-} else {
-    console.log('[FCM] Chưa thấy serviceAccountKey.json.');
+} catch (err) {
+    console.error('[FCM] Lỗi khởi tạo Firebase Admin:', err.message);
 }
 
 const recentSignals = [];
 const deviceTokens = new Set();
 const sseClients = new Set();
 
-if (process.env.DEVICE_FCM_TOKEN && process.env.DEVICE_FCM_TOKEN.trim() !== '') {
-    deviceTokens.add(process.env.DEVICE_FCM_TOKEN.trim());
-}
+// Có thể khai báo nhiều token, cách nhau bằng dấu phẩy. Token này luôn được nạp lại
+// sau mỗi lần Render khởi động, nên push không bị mất khi server ngủ/restart.
+(process.env.DEVICE_FCM_TOKEN || '')
+.split(',')
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .forEach((t) => deviceTokens.add(t));
 
 function registerToken(token) {
     if (typeof token === 'string' && token.trim() !== '') {
@@ -56,6 +68,14 @@ function broadcastSse(eventName, payload) {
         client.write(dataStr);
     }
 }
+
+// Giữ kết nối SSE không bị proxy của Render cắt vì "im lặng" quá lâu.
+// Dòng bắt đầu bằng ":" là chú thích, app Flutter đã bỏ qua các dòng này.
+setInterval(() => {
+    for (const client of sseClients) {
+        client.write(': ping\n\n');
+    }
+}, 25000).unref();
 
 async function handleIncomingSignal(rawSignal, overrideToken) {
     const record = {
@@ -94,44 +114,58 @@ async function handleIncomingSignal(rawSignal, overrideToken) {
             record.message ||
             (record.value !== null ? `Giá trị: ${record.value}` : 'Có tín hiệu mới');
 
-        for (const token of tokenList) {
-            try {
-                await admin.messaging().send({
-                    token,
+        try {
+            const response = await messaging.sendEachForMulticast({
+                tokens: tokenList,
+                notification: {
+                    title,
+                    body,
+                },
+                data: {
+                    id: record.id,
+                    deviceId: record.deviceId,
+                    status: record.status,
+                    message: record.message,
+                    value: record.value !== null ? String(record.value) : '',
+                    receivedAt: record.receivedAt,
+                },
+                android: {
+                    priority: 'high',
                     notification: {
-                        title,
-                        body,
+                        channelId: 'signal_alerts_channel',
+                        sound: 'default',
+                        defaultVibrateTimings: true,
                     },
-                    data: {
-                        id: record.id,
-                        deviceId: record.deviceId,
-                        status: record.status,
-                        message: record.message,
-                        value: record.value !== null ? String(record.value) : '',
-                        receivedAt: record.receivedAt,
-                    },
-                    android: {
-                        priority: 'high',
-                        notification: {
-                            channelId: 'signal_alerts_channel',
+                },
+                apns: {
+                    payload: {
+                        aps: {
                             sound: 'default',
-                            defaultVibrateTimings: true,
+                            badge: 1,
                         },
                     },
-                    apns: {
-                        payload: {
-                            aps: {
-                                sound: 'default',
-                                badge: 1,
-                            },
-                        },
-                    },
-                });
-                sentCount++;
-            } catch (err) {
-                failedCount++;
-                fcmErrors.push({ token, reason: err.message });
-            }
+                },
+            });
+
+            sentCount = response.successCount;
+            failedCount = response.failureCount;
+
+            response.responses.forEach((r, i) => {
+                if (r.success) return;
+                const code = (r.error && r.error.code) || '';
+                fcmErrors.push({ token: tokenList[i].slice(0, 12) + '…', reason: code || r.error.message });
+                // Token hỏng (gỡ app, đổi máy) thì xóa khỏi danh sách.
+                if (
+                    code === 'messaging/registration-token-not-registered' ||
+                    code === 'messaging/invalid-registration-token'
+                ) {
+                    deviceTokens.delete(tokenList[i]);
+                }
+            });
+        } catch (err) {
+            failedCount = tokenList.length;
+            fcmErrors.push({ reason: err.message });
+            console.error('[FCM] Lỗi gửi thông báo:', err.message);
         }
     }
 
